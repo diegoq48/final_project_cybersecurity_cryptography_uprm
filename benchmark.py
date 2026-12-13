@@ -1,70 +1,52 @@
-"""Run the project's TCP endpoints, forwarding relay and KDC on private loopback ports and collect one measured application message per fresh session after a warm-up. A designated measurement hop checks the readability of benchmark-owned records. Sender-authored integrity controls exercise the actual network receiver, and an optional observations CSV supplies independent MITM results. The report records raw samples, counts, timing boundaries and success-rate denominators, and generates three figures alongside the CSV. Run with --help for the observation format and measurement definitions."""
+"""Run Task 5 on private TCP loopback ports and create one CSV and three graphs.
+Each measured message uses its own connection. Live relay experiments and
+sender-authored receiver checks are reported separately.
+"""
 
 import argparse
 import csv
 import io
 import logging
-import math
-import socket
 import os
+import socket
 import tempfile
-import sys
 from contextlib import ExitStack, contextmanager
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from queue import Empty, Queue
 from secrets import token_bytes
-from statistics import mean, median
+from statistics import mean, median, stdev
 from threading import Thread
 from time import perf_counter_ns
 
 from driver import background
 from kdc import SecureChannel, issue_key, secure_client, secure_server
-from mitm import MITM, Settings
+from mitm import LOG as RELAY_LOG, MITM, Settings
 from socket_app import Channel, receive_values
 
-LOG = logging.getLogger("benchmark")
+VALUE = b"Value = 100"
 EXPERIMENTS = {
     "E1": ("plaintext", "forward"), "E2": ("plaintext", "intercept"),
     "E3": ("plaintext", "modify"), "E4": ("KDC + AES", "forward"),
     "E5": ("KDC + AES", "intercept"), "E6": ("KDC + AES", "modify"),
 }
-OBSERVATION = ("experiment", "session", "message", "latency_ms", "key_ms",
-               "modified", "accepted_modified", "readable")
-COLUMNS = ("table", "experiment", "security", "operation", "source", "status",
-           "session", "message", "messages", "latency_samples", "key_sessions",
-           "latency_ms", "key_ms", "modified", "accepted_modified", "success_pct",
-           "readable", "readability_samples", "wrong_key_rejected", "median_latency_ms")
-INPUT_HELP = """Observation CSV header:
-  experiment,session,message,latency_ms,key_ms,modified,accepted_modified,readable
-
-Supply one recorded message per row for E2, E3, E5 or E6. Identify the session
-and message within its experiment. For E2/E5, readable is 1 if the original
-value was recognizable at the intermediary, otherwise 0. For E3/E6, modified
-is 1 only when the transmitted message was actually changed. accepted_modified
-is 1 only when the server accepted that changed message. Use server evidence
-for acceptance. Enter 0 for a known negative result. Leave unrelated fields
-empty. Enter latency only for an acknowledged message and key_ms at most once
-per encrypted session. Times are in milliseconds.
-
-E1/E4 use normal forwarding. For E2/E5 the sender explicitly routes its fixed
-test record through a separate measuring hop. The hop checks for the known
-plaintext and forwards the record unchanged. E3/E6 control rows are TCP
-receiver tests with alternate plaintext or a damaged tag prepared by the test
-client. Network MITM observations supplied for E3/E6 appear separately.
-
-latency_ms measures client send through verified echo, after one warm-up.
-key_ms measures secure_client through READY, including distribution and key
-confirmation. Rejected records have no acknowledgment latency. Summary times
-are arithmetic means. success_pct = 100 * accepted_modified / modified, blank
-for zero attempts. Each figure and the CSV share the --output filename stem.
-"""
+COLUMNS = (
+    "table", "experiment", "security", "operation", "messages", "success_pct", "latency_ms", "key_ms",
+    "session", "message", "client_sent", "server_received", "client_echo", "server_verdict",
+    "attempted", "modified", "accepted_modified", "server_accepted", "ack_confirmed",
+    "readable", "readable_pct", "readability_samples", "wrong_key_rejected", "relay_display",
+    "server_receive_ms", "server_verdict_ms", "server_ack_ms", "rejection_ms",
+    "latency_samples", "median_latency_ms", "latency_sd_ms", "overhead_ms", "overhead_pct",
+    "key_sessions", "fresh_key", "key_confirmed", "session_id",
+    "sent_sha256", "forwarded_sha256", "intact_sha256", "source", "status", "notes",
+)
 
 
 @contextmanager
-def forwarding(upstream):
-    """Start the project's normal-forwarding listener on a free loopback port for the supplied local server address. Stop and join the listener when the trial group ends."""
-    settings = Settings("forward", b"", b"")
+def relay_address(upstream, mode):
+    """Start one stock relay on a temporary loopback port."""
+    settings = Settings(mode, VALUE, b"Value = 900")
     with MITM(("127.0.0.1", 0), upstream, settings) as proxy:
         thread = Thread(target=proxy.serve_forever, kwargs={"poll_interval": 0.05})
         thread.start()
@@ -94,303 +76,427 @@ def encode_record(channel, value):
         return Channel(buffer).receive()
 
 
-def observe_fixture(deliveries, incoming):
-    """Measure one explicitly submitted fixture and deliver it unchanged to its designated receiver. The queue supplies the exact expected record and open destination for this trial only."""
-    payload = incoming.receive()
-    expected, destination = deliveries.get(timeout=5)
-    if payload != expected:
-        raise ValueError("measurement hop received an unexpected fixture")
-    destination.send(payload)
-    incoming.send(b"visible" if b"Value = 100" in payload else b"opaque")
-
-
-def checked_server(rejections, master, channel):
-    """Run the regular encrypted server with its own master key and report authentication failures to the benchmark. Other failures propagate and invalidate the trial."""
+def wrong_key_receiver(contexts, wire):
+    """Check one intact application record on a TCP receiver with a deliberately different session key. Use the original session ID and sequence number so the key is the only changed input."""
+    session_id, sequence, wrong_key = contexts.get(timeout=5)
+    receiver = SecureChannel(wire, wrong_key, session_id, client=False)
+    receiver.received = sequence
     try:
-        secure_server(master, channel)
+        receiver.receive()
     except ValueError as error:
         if str(error) != "authentication failed":
             raise
-        rejections.put(True)
+        wire.send(b"wrong key rejected")
+        return
+    wire.send(b"wrong key accepted")
 
 
-def trial(exp, number, address, kdc, client_key, observer, deliveries, rejections, issued):
-    """Measure one numbered connection for the given condition. Use the supplied loopback services, queues and master key, verify the warm-up, and distinguish server-confirmed rejection from transport errors."""
-    marker = b"Value = 100"
-    source = {"E2": "instrumented loopback hop", "E5": "instrumented loopback hop",
-              "E3": "sender-authored TCP control", "E6": "sender-authored TCP control"}
-    row = dict(experiment=exp, session=number, message=2, source=source.get(exp, "loopback"))
+class EndpointStream:
+    """Remember the most recent framed I/O at a benchmark endpoint.
+
+    Channel writes header and payload together and reads the payload last.
+    The server takes its snapshot at the application receipt or rejection,
+    before a later ACK or END can replace the observation.
+    """
+
+    def __init__(self, stream):
+        self.stream = stream
+
+    def write(self, frame):
+        self.sent = frame[4:]
+        return self.stream.write(frame)
+
+    def flush(self):
+        self.stream.flush()
+
+    def read(self, size):
+        self.received = self.stream.read(size)
+        self.received_at = perf_counter_ns()
+        return self.received
+
+
+class ClientChannel(Channel):
+    """Time the challenge before secure_client makes its KDC request.
+
+    The rest of the handshake reads via SecureChannel on the same stream.
+    """
+
+    def receive(self):
+        payload = super().receive()
+        self.challenge_at = perf_counter_ns()
+        return payload
+
+
+class SessionLog(logging.Handler):
+    """Collect the stock endpoint and relay logs during one serial trial."""
+
+    def __init__(self):
+        super().__init__()
+        self.events = []
+        self.upstream = []
+
+    def emit(self, record):
+        if record.name == "socket_app":
+            now = perf_counter_ns()
+            event = record.getMessage()
+            self.events.append(event)
+            if event.startswith("received "):
+                self.snapshot(now)
+            elif event == "client confirmed message 1":
+                self.confirmed_at = now
+        elif record.args and record.args[0] == "client -> server":
+            self.upstream.append(record.getMessage())
+
+    def snapshot(self, when):
+        self.verdict_at = when
+        self.payload = self.server.received
+        self.received_at = self.server.received_at
+
+    @contextmanager
+    def capture(self):
+        with ExitStack() as stack:
+            for logger in (logging.getLogger("socket_app"), RELAY_LOG):
+                stack.callback(logger.setLevel, logger.level)
+                stack.callback(setattr, logger, "propagate", logger.propagate)
+                logger.setLevel(logging.INFO)
+                logger.propagate = False
+                logger.addHandler(self)
+                stack.callback(logger.removeHandler, self)
+            yield
+
+
+def measured_server(sessions, handler, wire):
+    """Report completion or an explicit server error to the waiting client."""
+    log, result = sessions.get(timeout=5)
+    log.server = EndpointStream(wire.stream)
+    try:
+        # Plaintext needs a readiness round trip to exclude thread startup.
+        # Encrypted sessions already have a bidirectional handshake.
+        if handler is receive_values:
+            wire.expect(b"BENCH START")
+            wire.send(b"BENCH READY")
+        handler(Channel(log.server))
+    except ValueError as error:
+        if str(error) == "authentication failed":
+            log.snapshot(perf_counter_ns())
+        result.put(str(error))
+    except (OSError, EOFError) as error:
+        result.put(str(error))
+    else:
+        result.put("completed")
+
+
+def check_wrong_key(channel, payload, diagnostic, contexts):
+    """Reuse the intact encrypted record at the same counter with one key bit changed."""
+    wrong_key = bytes([channel.key[0] ^ 1]) + channel.key[1:]
+    contexts.put((channel.session_id, channel.sent - 1, wrong_key))
     with ExitStack() as stack:
+        receiver = connect(stack, diagnostic)
+        receiver.send(payload)
+        receiver.expect(b"wrong key rejected")
+
+
+def trial(exp, number, address, sessions, kdc, client_key, issued, key_check, control=False):
+    """Measure one value per connection. The client and server share a monotonic clock."""
+    security, mode = EXPERIMENTS[exp]
+    encrypted = security != "plaintext"
+    row = dict(experiment=exp, session=number, message=1, client_sent=VALUE.decode(),
+               source="sender-authored TCP control" if control else "loopback MITM")
+    log, result = SessionLog(), Queue()
+    sessions.put((log, result))
+    with log.capture(), ExitStack() as stack:
         wire = connect(stack, address)
-        channel = wire
-        if exp in ("E4", "E5", "E6"):
-            start = perf_counter_ns()
-            channel = secure_client(client_key, kdc, wire)
-            row["key_ms"] = (perf_counter_ns() - start) / 1_000_000
+        if not encrypted:
+            wire.send(b"BENCH START")
+            wire.expect(b"BENCH READY")
+        client = EndpointStream(wire.stream)
+        channel = ClientChannel(client)
+        if encrypted:
+            handshake = channel
+            channel = secure_client(client_key, kdc, handshake)
+            row["key_ms"] = (perf_counter_ns() - handshake.challenge_at) / 1e6
             if channel.key in issued:
-                raise ValueError("KDC issued a duplicate session key")
+                raise ValueError("KDC reused a session key")
             issued.add(channel.key)
-        channel.send(b"Value = 0")
-        channel.expect(b"Value = 0")
-        channel.send(b"ACK 1")
-        probe = connect(stack, observer) if exp in ("E2", "E5") else None
-        expected = marker
-        start = perf_counter_ns()
-        if probe:
-            payload = encode_record(channel, marker)
-            deliveries.put((payload, wire))
-            probe.send(payload)
-            visibility = probe.receive()
-            if visibility not in (b"visible", b"opaque"):
-                raise ValueError("invalid measurement-hop receipt")
-            row["readable"] = int(visibility == b"visible")
-        elif exp == "E3":
-            expected = b"Value = 900"
-            row["modified"] = 1
-            channel.send(expected)
-        elif exp == "E6":
-            payload = encode_record(channel, marker)
-            row["modified"] = 1
-            # Check an intact local copy with the wrong key at the correct record number.
-            with io.BytesIO() as buffer:
-                Channel(buffer).send(payload)
-                buffer.seek(0)
-                wrong = SecureChannel(Channel(buffer), token_bytes(16), channel.session_id, client=False)
-                wrong.received = channel.sent - 1
-                try:
-                    wrong.receive()
-                    row["wrong_key_rejected"] = 0
-                except ValueError as error:
-                    if str(error) != "authentication failed":
-                        raise
-                    row["wrong_key_rejected"] = 1
-            # Submit a single known-invalid test vector from the originating endpoint.
-            wire.send(payload[:-1] + bytes([payload[-1] ^ 1]))
+            row.update(session_id=channel.session_id.hex(), fresh_key=1, key_confirmed=1)
+
+        # All setup frames have passed the relay before READY reaches the client.
+        log.upstream.clear()
+        if control:
+            intact = encode_record(channel, VALUE)
+            check_wrong_key(channel, intact, *key_check)
+            row.update(wrong_key_rejected=1, intact_sha256=sha256(intact).hexdigest())
+            # Negative test vector from the existing benchmark. Change the tag
+            # at the sender and keep this trial out of the relay success rate.
+            damaged = intact[:-1] + bytes([intact[-1] ^ 1])
+            start = perf_counter_ns()
+            wire.send(damaged)
+            sent = damaged
         else:
-            channel.send(marker)
+            start = perf_counter_ns()
+            channel.send(VALUE)
+            sent = client.sent
+
         try:
-            channel.expect(expected)
+            echo = channel.receive()
         except EOFError:
-            if exp != "E6":
-                raise
-            try:
-                rejections.get(timeout=5)
-            except Empty as error:
-                raise ValueError("disconnect without a server authentication verdict") from error
-            row["accepted_modified"] = 0
-            return row
-        row["latency_ms"] = (perf_counter_ns() - start) / 1_000_000
-        if exp in ("E3", "E6"):
-            row["accepted_modified"] = 1
-        channel.send(b"ACK 2")
-        channel.send(b"END")
-        channel.expect(b"BYE")
-    return row
+            echo = None
+        else:
+            if echo != VALUE:
+                raise ValueError(f"{exp} client received an unexpected echo")
+            end = perf_counter_ns()
+            row.update(client_echo=echo.decode(), latency_ms=(end - start) / 1e6)
+            channel.send(b"ACK 1")
+            channel.send(b"END")
+            channel.expect(b"BYE")
+
+        outcome = result.get(timeout=5)
+        if echo is None:
+            if not encrypted or outcome != "authentication failed" or log.events:
+                raise ValueError(f"{exp} unverified disconnect: {outcome}")
+            row.update(server_verdict=outcome, server_accepted=0, ack_confirmed=0,
+                       rejection_ms=(log.verdict_at - start) / 1e6)
+        else:
+            if (outcome != "completed" or len(log.events) != 2
+                    or not log.events[0].startswith("received ")
+                    or log.events[1] != "client confirmed message 1"):
+                raise ValueError(f"{exp} incomplete server exchange: {outcome}, {log.events}")
+            value = log.events[0][len("received "):]
+            row.update(server_received=value, server_verdict="accepted", server_accepted=1,
+                       ack_confirmed=1, server_ack_ms=(log.confirmed_at - start) / 1e6)
+            if not encrypted and value.encode() != log.payload:
+                raise ValueError("plaintext server log disagrees with the received frame")
+            if sent == log.payload and value != VALUE.decode():
+                raise ValueError("unchanged application record yielded an unexpected value")
+
+        row.update(sent_sha256=sha256(sent).hexdigest(),
+                   forwarded_sha256=sha256(log.payload).hexdigest(),
+                   server_receive_ms=(log.received_at - start) / 1e6,
+                   server_verdict_ms=(log.verdict_at - start) / 1e6)
+        changed = int(sent != log.payload)
+        if (control or mode != "modify") and changed:
+            raise ValueError("unexpected change in transit")
+        if control:
+            changed = int(damaged != intact)
+        elif mode != "forward":
+            if not log.upstream:
+                raise ValueError(f"{exp} missing relay observation")
+            display = log.upstream[0]
+            row["relay_display"] = ascii(display)
+            if mode == "intercept":
+                row["readable"] = int(VALUE.decode() in display)
+        if mode == "modify":
+            row.update(attempted=1, modified=changed,
+                       accepted_modified=changed * row["server_accepted"])
+        return row
 
 
 def measure(trials):
-    """Run at least ten independent connections per condition using the same two master keys. Alternate condition order across rounds and log every observation without exposing keys."""
+    """Run the six stock modes and separate integrity controls on private loopback ports."""
     client_key, server_key = token_bytes(16), token_bytes(16)
-    deliveries, rejections = Queue(), Queue()
-    issued = set()
+    sessions, contexts, issued = Queue(), Queue(), set()
     with ExitStack() as services:
         kdc = services.enter_context(background(partial(issue_key, client_key, server_key)))
-        observer = services.enter_context(background(partial(observe_fixture, deliveries)))
-        plain = services.enter_context(background(receive_values))
-        secure = services.enter_context(background(partial(checked_server, rejections, server_key)))
-        plain_relay = services.enter_context(forwarding(plain))
-        secure_relay = services.enter_context(forwarding(secure))
+        diagnostic = services.enter_context(background(partial(wrong_key_receiver, contexts)))
+        plain = services.enter_context(background(partial(measured_server, sessions, receive_values)))
+        encrypted_handler = partial(secure_server, server_key)
+        secure = services.enter_context(background(partial(measured_server, sessions, encrypted_handler)))
+        addresses = {}
+        for exp, (security, mode) in EXPERIMENTS.items():
+            upstream = plain if security == "plaintext" else secure
+            addresses[exp] = services.enter_context(relay_address(upstream, mode))
+
+        # Reverse the order on alternate rounds to balance timing drift.
+        samples, controls = [], []
         order = ("E1", "E4", "E2", "E5", "E3", "E6")
+        run = partial(trial, sessions=sessions, kdc=kdc, client_key=client_key,
+                      issued=issued, key_check=(diagnostic, contexts))
         for number in range(1, trials + 1):
             for exp in (order if number % 2 else reversed(order)):
-                address = secure_relay if exp in ("E4", "E5", "E6") else plain_relay
-                row = trial(exp, number, address, kdc, client_key, observer,
-                            deliveries, rejections, issued)
-                LOG.info("sample %s", row)
-                yield row
-
-
-def read_observations(path):
-    """Read per-message observations from path and validate times, experiment-specific outcome flags and unique IDs. Report the CSV line number for incomplete or contradictory evidence."""
-    seen = set()
-    timed_sessions = set()
-    with path.open(newline="", encoding="utf-8-sig") as stream:
-        reader = csv.DictReader(stream)
-        if tuple(reader.fieldnames or ()) != OBSERVATION:
-            raise ValueError("observation header must be " + ",".join(OBSERVATION))
-        for raw in reader:
-            try:
-                if None in raw or None in raw.values():
-                    raise ValueError("unexpected field count")
-                row = {k: v.strip() for k, v in raw.items() if v.strip()}
-                exp, session, message = (row[k] for k in ("experiment", "session", "message"))
-                if exp not in ("E2", "E3", "E5", "E6") or (exp, session, message) in seen:
-                    raise ValueError("unexpected experiment or duplicate message ID")
-                seen.add((exp, session, message))
-                for field in ("latency_ms", "key_ms"):
-                    if field in row:
-                        row[field] = float(row[field])
-                        if not math.isfinite(row[field]) or row[field] < 0:
-                            raise ValueError(f"{field} must be finite and nonnegative")
-                if "key_ms" in row:
-                    if exp in ("E2", "E3") or (exp, session) in timed_sessions:
-                        raise ValueError("key_ms requires a new encrypted session")
-                    timed_sessions.add((exp, session))
-                flags = ("readable",) if exp in ("E2", "E5") else ("modified", "accepted_modified")
-                for field in ("readable", "modified", "accepted_modified"):
-                    if field in flags:
-                        if row.get(field) not in ("0", "1"):
-                            raise ValueError(f"{field} must be 0 or 1")
-                        row[field] = int(row[field])
-                    elif field in row:
-                        raise ValueError(f"{field} does not apply to {exp}")
-                if row.get("accepted_modified", 0) > row.get("modified", 0):
-                    raise ValueError("accepted modification requires an actual modification")
-                yield dict(row, source="recorded")
-            except (KeyError, ValueError) as error:
-                raise ValueError(f"{path} line {reader.line_num}: {error}") from error
+                samples.append(run(exp, number, addresses[exp]))
+            # Damaged records travel via normal forwarding, outside E6 totals.
+            controls.append(run("E6", number, addresses["E4"], control=True))
+        return samples, controls
 
 
 def summarize(exp, rows):
-    """Combine one experiment's message rows into counts and means. Use the number of actual modifications for the success-rate denominator and leave missing or inapplicable metrics blank."""
+    """Compute Table 4 using only recorded attempts and acknowledged latencies."""
+    if len(rows) < 10:
+        raise ValueError(f"{exp} requires at least 10 messages")
     latency = [r["latency_ms"] for r in rows if "latency_ms" in r]
     keys = [r["key_ms"] for r in rows if "key_ms" in r]
     row = dict(experiment=exp, messages=len(rows), latency_samples=len(latency),
-               key_sessions=len(keys), source=rows[0]["source"] if rows else "no observations")
-    row["status"] = "sample target met" if len(rows) >= 10 else "below 10 messages" if rows else "awaiting observations"
+               key_sessions=len(keys), source=rows[0]["source"], status="sample target met")
     if latency:
         row["latency_ms"] = mean(latency)
         row["median_latency_ms"] = median(latency)
     if keys:
         row["key_ms"] = mean(keys)
-    if rows and exp in ("E3", "E6"):
-        row["modified"] = sum(r["modified"] for r in rows)
-        row["accepted_modified"] = sum(r["accepted_modified"] for r in rows)
-        if row["modified"]:
-            row["success_pct"] = 100 * row["accepted_modified"] / row["modified"]
-        else:
-            row["status"] += ", no modifications attempted"
-    if rows and exp in ("E2", "E5"):
+    if exp in ("E3", "E6"):
+        for field in ("attempted", "modified", "accepted_modified"):
+            row[field] = sum(r[field] for r in rows)
+        row["success_pct"] = 100 * row["accepted_modified"] / row["attempted"]
+    if exp in ("E2", "E5"):
         row["readability_samples"] = len(rows)
         row["readable"] = sum(r["readable"] for r in rows)
-    if rows and "wrong_key_rejected" in rows[0]:
-        row["wrong_key_rejected"] = sum(r["wrong_key_rejected"] for r in rows)
+        row["readable_pct"] = 100 * row["readable"] / len(rows)
+    if len(latency) >= 2:
+        row["latency_sd_ms"] = stdev(latency)
+    for key in ("server_receive_ms", "server_verdict_ms", "server_ack_ms", "rejection_ms"):
+        times = [r[key] for r in rows if key in r]
+        if times:
+            row[key] = mean(times)
+    for key in ("server_accepted", "ack_confirmed", "fresh_key", "key_confirmed", "wrong_key_rejected"):
+        if key in rows[0]:
+            row[key] = sum(r[key] for r in rows)
+    if row["source"] == "loopback MITM":
+        row["notes"] = {
+            "E1": "Client send to verified echo. Server ACK timing ends at confirmation.",
+            "E2": "Readability counts relay displays containing the original value.",
+            "E3": "Compare client_sent, server_received and client_echo. Success counts accepted changes per attempt.",
+            "E4": "Overhead relative to E1. Key setup includes mutual confirmation through READY.",
+            "E5": "Readability counts relay displays containing the original value.",
+            "E6": "Each record evaluated in modify mode counts as an attempt. Unchanged records are not successes.",
+        }[exp]
+    else:
+        row["notes"] = "Separate receiver check excluded from Table 4. Modified is relative to the intact fixture."
     return row
 
 
-def write_report(path, tables):
-    """Write a rectangular CSV at path with each summary and its underlying message rows. The table prefix identifies independent measurements and sender-authored controls."""
+def summaries(samples):
+    """Produce Table 4 and the E4 cost relative to E1 from one set of trials."""
+    rows = {exp: summarize(exp, [r for r in samples if r["experiment"] == exp])
+            for exp in EXPERIMENTS}
+    baseline = rows["E1"]["latency_ms"]
+    delta = rows["E4"]["latency_ms"] - baseline
+    rows["E4"].update(overhead_ms=delta, overhead_pct=100 * delta / baseline)
+    return rows
+
+
+def write_report(path, rows, samples, controls):
+    """Write Table 4 and the underlying trials, followed by the separate checks."""
     with path.open("w", newline="", encoding="utf-8") as stream:
-        writer = csv.DictWriter(stream, COLUMNS)
+        writer = csv.DictWriter(stream, COLUMNS, lineterminator="\n")
         writer.writeheader()
-        for prefix, data in tables.items():
-            for exp, (security, operation) in EXPERIMENTS.items():
-                group = [r for r in data if r["experiment"] == exp]
-                if prefix and not group:
-                    continue
-                summary = summarize(exp, group)
-                writer.writerow(dict(summary, table=prefix + "summary", security=security, operation=operation))
-                LOG.info("%s %s", prefix + "summary", summary)
-            for sample in data:
-                security, operation = EXPERIMENTS[sample["experiment"]]
-                writer.writerow(dict(sample, table=prefix + "message", security=security, operation=operation))
+        for table, records in (("summary", rows.values()), ("message", samples),
+                               ("control_summary", [summarize("E6", controls)]),
+                               ("control_message", controls)):
+            for record in records:
+                security, operation = EXPERIMENTS[record["experiment"]]
+                if table.startswith("control_"):
+                    operation = "damaged tag"
+                data = {k: round(v, 9) if isinstance(v, float) else v for k, v in record.items()}
+                writer.writerow(dict(data, table=table, security=security, operation=operation))
 
 
-def figures(base, tables):
-    """Render three PNG figures beside the CSV stem from the same raw observations. Show actual sample counts and missing denominators explicitly so an unmeasured rate cannot appear as a zero."""
+def figures(base, rows, samples):
+    """Graph only the six live conditions. Use the first ten E4 sessions for Task 5(c)."""
     import matplotlib
     matplotlib.use("Agg")
     import matplotlib.pyplot as plt
-    from matplotlib.ticker import MaxNLocator
 
-    colors = ["#29658b", "#ad5625"]
-    groups = {exp: [r for r in tables[""] if r["experiment"] == exp] for exp in EXPERIMENTS}
-    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
+    colors = ["#176678", "#ad5021"]
+
+    def plot(title, ylabel):
+        fig, ax = plt.subplots(figsize=(7, 4.3), constrained_layout=True)
+        ax.set_title(title, loc="left", weight="bold", pad=14)
+        ax.set_ylabel(ylabel)
+        ax.spines["right"].set_visible(False)
+        ax.spines["top"].set_visible(False)
+        ax.grid(axis="y", alpha=0.2)
+        ax.set_axisbelow(True)
+        return fig, ax
+
+    def save(fig, name):
+        fig.savefig(f"{base}_{name}.png", dpi=180)
+        plt.close(fig)
+
+    fig, ax = plot("Modified messages accepted by the server", "Accepted / attempted (%)")
+    for x, exp in enumerate(("E3", "E6")):
+        row = rows[exp]
+        pct = row["success_pct"]
+        ax.bar(x, pct, width=0.5, color=colors[x])
+        ax.scatter(x, pct, color=colors[x], zorder=3, s=30)
+        ax.text(x, pct + 4, f"{pct:.1f}%  ({row['accepted_modified']}/{row['attempted']})",
+                ha="center", weight="bold")
+    ax.set(xticks=[0, 1], xlim=(-0.6, 1.6), ylim=(-2, 115), yticks=[0, 25, 50, 75, 100])
+    ax.set_xticklabels(["E3 · Plaintext", "E6 · KDC + AES"])
+    save(fig, "integrity")
+
+    fig, ax = plot("Average communication latency under normal forwarding", "Send to verified echo (ms)")
     for x, exp in enumerate(("E1", "E4")):
-        values = [r["latency_ms"] for r in groups[exp]]
-        ax.bar(x, mean(values), width=0.54, color=colors[x], alpha=0.7)
-        ax.scatter([x] * len(values), values, s=13, color="#212121", zorder=3)
-        ax.text(x, max(values), f"  Mean {mean(values):.2f} ms", ha="center", va="bottom")
-    ax.set(xticks=[0, 1], xticklabels=["E1 · Plaintext", "E4 · KDC + AES"],
-           ylabel="Value to verified echo (ms)", title="Normal forwarding latency")
-    ax.margins(y=0.15)
-    fig.savefig(str(base) + "_latency.png", dpi=160)
-    plt.close(fig)
+        values = [r["latency_ms"] for r in samples if r["experiment"] == exp]
+        ax.bar(x, mean(values), width=0.5, color=colors[x], alpha=0.85)
+        ax.scatter([x] * len(values), values, s=15, color="#202930", zorder=3)
+        ax.annotate(f"Mean {mean(values):.3f} ms", (x, max(values)), xytext=(0, 6),
+                    textcoords="offset points", ha="center", weight="bold")
+    ax.set_xticks([0, 1])
+    ax.set_xticklabels(["E1 · Plaintext", "E4 · KDC + AES"])
+    ax.margins(y=0.19)
+    save(fig, "latency")
 
-    sessions = groups["E4"]
-    fig, ax = plt.subplots(figsize=(7, 4.2), constrained_layout=True)
-    times = [r["key_ms"] for r in sessions]
-    ax.plot([r["session"] for r in sessions], times, "o-", color=colors[1])
-    ax.axhline(mean(times), linestyle="--", color="#444444", label=f"Mean {mean(times):.2f} ms")
-    ax.xaxis.set_major_locator(MaxNLocator(integer=True))
-    ax.set(xlabel="Independent E4 session", ylabel="Time through key confirmation (ms)",
-           title=f"Key distribution across {len(times)} sessions", ylim=(0, max(times) * 1.15))
+    fig, ax = plot("Key distribution over 10 independent sessions", "Setup through key confirmation (ms)")
+    times = [r["key_ms"] for r in samples if r["experiment"] == "E4"][:10]
+    ax.plot(range(1, 11), times, "o-", color=colors[1])
+    ax.axhline(mean(times), linestyle="--", color=colors[0], label=f"Mean {mean(times):.3f} ms")
+    ax.set(xticks=range(1, 11), xlabel="E4 session", ylim=(0, max(times) * 1.2))
     ax.legend()
-    fig.savefig(str(base) + "_key_distribution.png", dpi=160)
-    plt.close(fig)
+    save(fig, "key_distribution")
 
-    fig, axes = plt.subplots(1, 2, figsize=(9, 4.5), sharey=True, constrained_layout=True)
-    fig.suptitle("Acceptance of modified application records")
-    for ax, prefix, title in zip(axes, ("", "control_"), ("Recorded MITM trials", "Sender-authored TCP controls")):
-        for x, exp in enumerate(("E3", "E6")):
-            data = [r for r in tables[prefix] if r["experiment"] == exp]
-            summary = summarize(exp, data)
-            pct = summary.get("success_pct")
-            if pct is None:
-                label = "No data" if not data else "No attempts"
-                ax.text(x, 48, label, ha="center", color="#555555")
-            else:
-                ax.bar(x, pct, color=colors[x], width=0.52)
-                ax.scatter(x, pct, color=colors[x], zorder=3, s=20)
-                label = f"{pct:.0f}% ({summary['accepted_modified']}/{summary['modified']})"
-                ax.text(x, pct + 3, label, ha="center")
-        ax.set(xticks=[0, 1], xticklabels=["E3 · Plaintext", "E6 · AES"], xlim=(-0.6, 1.6),
-               ylim=(-2, 115), yticks=[0, 25, 50, 75, 100], title=title)
-    axes[0].set_ylabel("Accepted / attempted modifications (%)")
-    fig.savefig(str(base) + "_integrity.png", dpi=160)
-    plt.close(fig)
+
+def print_results(rows, samples, controls):
+    """Show the three Table 4 metrics and the observed outcomes for the report."""
+    # One actual exchange per mode for the Task 2 and Task 4 demonstrations.
+    for r in samples:
+        if r["session"] == 1 and "relay_display" in r:
+            print(r["experiment"], "relay", r["relay_display"])
+            print(f"   sent {r['client_sent']} | server {r['server_received']} | echo {r['client_echo']}")
+    print("Task 5    Messages    Success (%)    Latency (ms)    Key setup (ms)")
+    for exp, row in rows.items():
+        fields = [f"{row[k]:.4f}" if k in row else "—"
+                  for k in ("success_pct", "latency_ms", "key_ms")]
+        print(f"{exp:<10}{row['messages']:>8}{fields[0]:>15}{fields[1]:>16}{fields[2]:>18}")
+    for exp in ("E2", "E5"):
+        row = rows[exp]
+        print(f"{exp} readable at relay {row['readable']}/{row['messages']}")
+    for exp in ("E3", "E6"):
+        row = rows[exp]
+        print(f"{exp} attempted {row['attempted']}, changed {row['modified']}, "
+              f"accepted changes {row['accepted_modified']}")
+    print(f"E4 minus E1 latency {rows['E4']['overhead_ms']:+.4f} ms ({rows['E4']['overhead_pct']:+.2f}%)")
+    print(f"Separate checks on {len(controls)} sessions, "
+          f"{sum(1 - r['server_accepted'] for r in controls)} damaged tags rejected, "
+          f"{sum(r['wrong_key_rejected'] for r in controls)} wrong keys rejected.")
 
 
 def main():
-    """Parse trial count, optional recorded observations and report destination. Stage the CSV and figures together so a measurement or plotting failure preserves the previous run."""
-    parser = argparse.ArgumentParser(description=__doc__, epilog=INPUT_HELP,
-                                     formatter_class=argparse.RawDescriptionHelpFormatter)
-    parser.add_argument("--trials", type=int, default=12, help="independent sessions per condition (default 12)")
-    parser.add_argument("--observations", type=Path, help="optional independent E2/E3/E5/E6 observations CSV")
+    """Publish the CSV and plots only after all measurements and rendering succeed."""
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--trials", type=int, default=30, help="independent sessions per condition (default 30)")
     parser.add_argument("--output", type=Path, default=Path("benchmark.csv"), help="CSV destination and plot stem")
     args = parser.parse_args()
     if args.trials < 10 or args.output.suffix.lower() != ".csv":
         parser.error("use at least 10 trials and a .csv output path")
-    if args.observations and args.observations.resolve() == args.output.resolve():
-        parser.error("use separate paths for observations and output")
-    logging.basicConfig(level=logging.WARNING, format="%(levelname)s %(message)s", stream=sys.stdout)
-    LOG.setLevel(logging.INFO)
     try:
-        recorded = list(read_observations(args.observations)) if args.observations else []
-        network, controls, extra = list(recorded), [], []
-        recorded_exps = {r["experiment"] for r in recorded}
-        for row in measure(args.trials):
-            if row["experiment"] in ("E3", "E6"):
-                controls.append(row)
-            elif row["experiment"] in recorded_exps:
-                extra.append(row)
-            else:
-                network.append(row)
-        tables = {"": network, "control_": controls, "hop_": extra}
+        samples, controls = measure(args.trials)
+        rows = summaries(samples)
         args.output.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(dir=args.output.parent) as temp:
             stage = Path(temp)
             cache = stage / "plot-cache"
             os.environ.setdefault("MPLCONFIGDIR", str(cache))
             target = stage / args.output.name
-            write_report(target, tables)
-            figures(target.with_suffix(""), tables)
+            write_report(target, rows, samples, controls)
+            figures(target.with_suffix(""), rows, samples)
             for artifact in sorted(stage.iterdir()):
                 if artifact.is_file():
                     destination = args.output.parent / artifact.name
                     os.replace(artifact, destination)
-                    LOG.info("Wrote %s", destination)
-    except (ImportError, OSError, ValueError, EOFError, Empty) as error:
+        print_results(rows, samples, controls)
+        print(f"Wrote {args.output} and three graphs.")
+    except Empty:
+        parser.exit(1, "Timed out waiting for a server observation.\n")
+    except (ImportError, OSError, ValueError, EOFError) as error:
         parser.exit(1, f"Benchmark failed: {error}\n")
 
 
