@@ -1,0 +1,3 @@
+# Install the application's cryptography library and the benchmark's headless plotting library.
+-r requirements.txt
+matplotlib>=3.3
